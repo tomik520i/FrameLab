@@ -1,5 +1,7 @@
 #include "Graphics.hpp"
 #include "FramePacer.hpp"
+#include "ContentPacer.hpp"
+#include "ShadowLift.hpp"
 #include "RecordedReplay.hpp"
 #include "DisplayVerification.hpp"
 #include "Localization.hpp"
@@ -59,17 +61,24 @@ using Clock=std::chrono::steady_clock;
 double now(){return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();}
 std::ofstream trace;
 void log(const std::string& s){trace<<std::fixed<<std::setprecision(4)<<now()<<" "<<s<<std::endl;}
-struct Packet {std::vector<unsigned char> data;unsigned w=0,h=0;double received=0;uint64_t serial=0,scene=0,sourceEpoch=0;};
+// received: CPU callback time. clock: the same time de-jittered with the capture
+// device timestamps (equal to received when the source has no usable clock).
+struct Packet {std::vector<unsigned char> data;unsigned w=0,h=0;double received=0,clock=0;uint64_t serial=0,scene=0,sourceEpoch=0;};
 struct Mailbox {
  SubtitleTranslator* subtitles=nullptr;
  AnalysisRecorder* recorder=nullptr;
  std::mutex mutex;Packet latest;bool available=false;std::vector<unsigned char> signature,previousPixels,normalized;
  std::atomic<uint64_t> raw=0,unique=0,dropped=0,invalid=0;std::atomic<double> lastArrival=0,sourceInterval=1./30;double lastChangedArrival=0;
  uint64_t scene=0,sourceEpoch=0;LONGLONG lastPts=-1;
+ SourceClock sourceClock;std::atomic<bool> clockTracking=false;
  std::atomic<float> threshold=0.f;std::atomic<bool> dedup=true;unsigned sw=0,sh=0;
- void ingest(const DirectShowCapture::Frame& f,uint64_t epoch=0){
-  if(epoch!=sourceEpoch){sourceEpoch=epoch;++scene;lastPts=-1;lastChangedArrival=0;signature.clear();if(subtitles)subtitles->reset();}
+ // deviceClock: the frame carries a capture timestamp (DirectShow stream time).
+ // Player/file positions are not used: they can be coarser than callback time.
+ void ingest(const DirectShowCapture::Frame& f,uint64_t epoch=0,bool deviceClock=false){
+  if(epoch!=sourceEpoch){sourceEpoch=epoch;++scene;lastPts=-1;lastChangedArrival=0;signature.clear();sourceClock.reset();if(subtitles)subtitles->reset();}
   const double arrival=now();lastArrival=arrival;++raw;
+  // Every delivered frame (also unchanged ones) refines the de-jittered clock.
+  const double clock=sourceClock.map(arrival,deviceClock&&f.timestamp100ns>0?double(f.timestamp100ns)/1e7:-1);clockTracking=sourceClock.tracking();
   const unsigned fullH=f.sampleHeight?f.sampleHeight:f.height;
   if(!f.data||!f.width||!f.height||f.stride<f.width*4||f.dataSize<size_t(f.stride)*fullH||f.contentLeft+f.width>f.stride/4||f.contentTop+f.height>fullH){++invalid;return;}
   auto sourceRow=[&](unsigned y){const auto sy=f.contentTop+y;return f.data+size_t(f.bottomUp?fullH-1-sy:sy)*f.stride+f.contentLeft*4;};
@@ -97,10 +106,10 @@ struct Mailbox {
   if(!changed&&dedup)return;
   std::lock_guard lock(mutex);if(available)++dropped;latest.data.resize(size_t(f.width)*f.height*4);
   for(unsigned y=0;y<f.height;++y)memcpy(latest.data.data()+size_t(y)*f.width*4,row(y),f.width*4);
-  latest.w=f.width;latest.h=f.height;latest.received=arrival;latest.serial=raw;latest.scene=scene;latest.sourceEpoch=sourceEpoch;available=true;
+  latest.w=f.width;latest.h=f.height;latest.received=arrival;latest.clock=clock;latest.serial=raw;latest.scene=scene;latest.sourceEpoch=sourceEpoch;available=true;
  }
  bool take(Packet& p){std::lock_guard lock(mutex);if(!available)return false;std::swap(p,latest);available=false;return true;}
- void clear(){std::lock_guard lock(mutex);available=false;signature.clear();sw=sh=0;scene=sourceEpoch=0;lastPts=-1;raw=0;unique=0;dropped=0;invalid=0;lastArrival=0;lastChangedArrival=0;sourceInterval=1./30;}
+ void clear(){std::lock_guard lock(mutex);available=false;signature.clear();sw=sh=0;scene=sourceEpoch=0;lastPts=-1;raw=0;unique=0;dropped=0;invalid=0;lastArrival=0;lastChangedArrival=0;sourceInterval=1./30;sourceClock.reset();clockTracking=false;}
 };
 struct GpuMonitor {
  HMODULE dll=nullptr;void* device=nullptr;float utilization=-1,memoryMB=-1,freeMemoryMB=-1,temp=-1,power=-1;char name[96]="NVIDIA GPU";
@@ -204,7 +213,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
  wchar_t exe[MAX_PATH];GetModuleFileNameW(nullptr,exe,MAX_PATH);const auto root=std::filesystem::path(exe).parent_path();SetCurrentDirectoryW(root.c_str());
  std::filesystem::create_directories(root/L"logs");auto session=std::to_string(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
  trace.open(root/L"logs"/(session+".log"));std::ofstream csv(root/L"logs"/(session+".csv"));
- csv<<"elapsed_s,raw_input_fps,content_change_fps,content_submissions_fps,present_calls_fps,generated_fps,callback_to_present_mean_ms,callback_to_present_p95_ms,vfg_gpu_ms,gpu_total_percent,vram_total_mb,mailbox_drops,invalid_samples,os_observed_content_fps,presentation_queue,presentation_drops,os_observed_generated_fps,display_mode_hz,processed_pair_gap_ms,nr_worker_ms,nr_inference_gpu_ms,nr_ready_to_take_ms,loop_gap_max_ms,present_cpu_total_ms,window_foreground,window_fullscreen,nr_enabled,nr_height_limit,nr_passes,source_interval_ms,nr_economy,nr_evaluations_fps,fg_backend,rife_processing_ms,rife_loading\n";
+ csv<<"elapsed_s,raw_input_fps,content_change_fps,content_submissions_fps,present_calls_fps,generated_fps,callback_to_present_mean_ms,callback_to_present_p95_ms,vfg_gpu_ms,gpu_total_percent,vram_total_mb,mailbox_drops,invalid_samples,os_observed_content_fps,presentation_queue,presentation_drops,os_observed_generated_fps,display_mode_hz,processed_pair_gap_ms,nr_worker_ms,nr_inference_gpu_ms,nr_ready_to_take_ms,loop_gap_max_ms,present_cpu_total_ms,window_foreground,window_fullscreen,nr_enabled,nr_height_limit,nr_passes,source_interval_ms,nr_economy,nr_evaluations_fps,fg_backend,rife_processing_ms,rife_loading,content_pacing,pacing_target_ms,pacing_target_rises,source_clock_tracking,pacing_need_queue_max_ms,pacing_need_nr_max_ms,source_lag_max_ms,nr_finished_queue,shadow_lift_mode,scene_key,shadow_lift_applied,loop_iterations,loop_wait_ms,loop_wait_max_ms,loop_intake_ms,loop_draw_ms,loop_stats_ms,nr_takes,nr_take_wait_mean_ms,nr_busy_ms,intake_copy_ms,intake_vfg_upload_ms,intake_generate_ms,vfg_runs,vfg_run_mean_ms,vfg_run_max_ms,vfg_finish_ms\n";
  CoInitializeEx(nullptr,COINIT_MULTITHREADED);timeBeginPeriod(1);SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
  int result=0;bool restartRequested=false;
  try{
@@ -213,6 +222,10 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
   const bool legacyNrScheduling=args.find(L"--legacy-nr-scheduling")!=std::wstring::npos;
   const bool legacyNrTrim=args.find(L"--legacy-nr-trim")!=std::wstring::npos;
   const bool legacyOutputWait=args.find(L"--legacy-output-wait")!=std::wstring::npos;
+  // Pacing v4 (ContentPacer.hpp): content-clock deadlines with one adaptive
+  // latency target. --legacy-pacer keeps the free-running FramePacer for A/B;
+  // the older diagnostic loops above always use it.
+  const bool contentPacing=args.find(L"--legacy-pacer")==std::wstring::npos&&!legacyNrScheduling&&!legacyOutputWait;
   // A/B diagnostic: make the process-local timer/QoS request explicit. Never
   // changes a Windows power plan or a driver's global background FPS limit.
   const bool backgroundQos=args.find(L"--background-qos")!=std::wstring::npos;
@@ -297,7 +310,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
   auto savedSubtitleSettings=subtitleSettings;SubtitleModels subtitleModels(root);OpenAiSettings openAiSettings(root);CustomAiSettings customAiSettings;SubtitleTranslator subtitles(root);subtitles.setDiagnostics(&diagnostics);subtitles.configure(subtitleSettings);SubtitleSnapshot frozenSubtitle;
   SubtitleStylePicker subtitleStylePicker;SubtitleInspector subtitleInspector;SubtitleProfiles subtitleProfiles;subtitleProfiles.load(root/L"subtitle-profiles.txt");
   DisplayAwake displayAwake;
-  DisplayControls displayControls;displayControls.load(root/L"display-settings.txt");
+  DisplayControls displayControls;displayControls.load(root/L"display-settings.txt");ShadowLift shadowLift;shadowLift.control.load(root/L"shadow-lift-settings.txt");
   GpuMonitor gpu(g.adapterVendor==0x10de);snprintf(gpu.name,sizeof(gpu.name),"%s",g.adapterName.c_str());AnalysisRecorder analysis;RecordingLocation recordingLocation;recordingLocation.load(root,analysis);RecordingOutput recordingOutput;Mailbox mailbox;mailbox.subtitles=&subtitles;mailbox.recorder=&analysis;DirectShowCapture capture;WindowCapture pcCapture;bool isWindowCapture=false;bool pcSubtitlesOnly=args.find(L"--subtitle-only")!=std::wstring::npos;bool suspendedEffects=false,restoreFg=false,restoreNr=false,wasPcPaused=false;auto pcWindows=WindowCapture::enumerate();HWND selectedPcWindow=nullptr;DWORD selectedPcProcess=0;int pcFps=60;std::string pcWindowName;std::atomic<bool> demoRun=false;std::jthread demo;LocalVideoPlayer localVideo(root/L"media"/L"vlc");
   std::mutex replayErrorMutex;std::string replayError;
   bool live=false,isDemo=false,vfgInitialized=false,havePrevious=false,pending=false,vsync=args.find(L"--no-vsync")==std::wstring::npos,initFailed=false;
@@ -312,9 +325,16 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
   }
   bool automaticCuts=args.find(L"--no-auto-cut")==std::wstring::npos;
   int multiplier=args.find(L"--4x")!=std::wstring::npos?4:args.find(L"--3x")!=std::wstring::npos?3:2;unsigned generatedIndex=1;int sampleStride=args.find(L"--input60")!=std::wstring::npos?1:args.find(L"--input15")!=std::wstring::npos?4:args.find(L"--input20")!=std::wstring::npos?3:2;
-  struct QueuedImage {Texture image,enhanced;bool nrApplied=false;bool generated;uint64_t id,a,b,scene;double position,sourceTime;};
+  // nominal: display time on the de-jittered source timeline; readyAt: when the
+  // image entered the output queue (-1 for a re-submitted, already shown image).
+  struct QueuedImage {Texture image,enhanced;bool nrApplied=false;bool generated;uint64_t id,a,b,scene;double position,sourceTime,nominal=0,readyAt=-1;};
   std::vector<Texture> imagePool,enhancedPool;
   std::deque<QueuedImage> readyImages; FramePacer pacer;Texture presentedImage;
+  LatencyTarget latencyTarget;PairSpan pairSpan;double pairClock=0,pairSpanUsed=1./30,previousClock=0,displayedNominal=0,pairTakeDelay=0;
+  // Content pacing: NR results move here as soon as they are ready (source + enhanced
+  // copy), so NR never idles while a finished image waits for its deadline.
+  std::deque<QueuedImage> enhancedImages;
+  double needQueueMaxMs=0,needNrMaxMs=0,sourceLagMaxMs=0; // per-second telemetry
   bool freezePreview=false;std::string activeVideoName;
   Texture enhancedOriginals[2],enhancedGenerated,presentedEnhanced;TextureConvert nrConvert;FrameGenerator enhancedVfg;
   bool ecoNeedsSubmit=false,ecoWaiting=false,rawFgDone=false,enhancedFgDone=false,displayedEco=false;
@@ -329,13 +349,20 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
   auto retireEnhancer=[&]{if(enhancer){if(displayed==enhancer->original.view.Get())displayed=presentedImage.view.Get();enhancer->requestStop();retiringEnhancers.push_back(std::move(enhancer));}nrReset=true;nrHistory.clear();};
   uint64_t presentationDrops=0; double displayedAt=0,lastDraw=-1,nrSubmittedAt=0,nrQueueWaitMs=0,lastContentAt=0;
   bool presentationPermit=false;bool debugFrames=true,debugText=true,fullscreenStats=false;int debugDuration=0;std::string lastDebugSettings;
-  double presentationWaitMs=0,loopPrevious=0,loopGapMaxMs=0,presentCpuMs=0;uint64_t occludedPresents=0;
+  double presentationWaitMs=0,loopPrevious=0,loopGapMaxMs=0,presentCpuMs=0;
+  // Per-second loop profile: where an iteration's time goes, and how long NR waits.
+  double loopWaitMs=0,loopWaitMaxMs=0,loopIntakeMs=0,loopDrawMs=0,loopStatsMs=0,nrTakeWaitMs=0,nrBusyMs=0,intakeCopyMs=0,intakeUploadMs=0,intakeGenerateMs=0,vfgRunMs=0,vfgRunMaxMs=0,vfgFinishMs=0;unsigned loopIterations=0,nrTakes=0,vfgRuns=0;
+  const bool cpuVfgUpload=args.find(L"--vfg-cpu-upload")!=std::wstring::npos;uint64_t occludedPresents=0;
   std::ofstream pacingLog;if(args.find(L"--verify-pacing")!=std::wstring::npos){pacingLog.open(root/L"logs"/(session+"-pacing.csv"));pacingLog<<"time_s,generated,source_id,queue,source_A,source_B,phase,callback_to_present_ms\n";}
   auto enqueueImage=[&](Texture& texture,bool generatedFrame,uint64_t id,uint64_t a,uint64_t b,double position,double sourceTime,Texture* enhanced=nullptr){
    // Bounded latency: discard stale output when the display cannot keep up.
    if(readyImages.size()>=6){presentationDrops+=readyImages.size();readyImages.clear();}
    QueuedImage q{};if(imagePool.empty())q.image.create(g.device.Get(),w,h);else{q.image=std::move(imagePool.back());imagePool.pop_back();}g.context->CopyResource(q.image.texture.Get(),texture.texture.Get());
-   q.generated=generatedFrame;q.id=id;q.a=a;q.b=b;q.position=position;q.sourceTime=sourceTime;q.scene=currentScene;if(enhanced){if(enhancedPool.empty())q.enhanced.create(g.device.Get(),w,h);else{q.enhanced=std::move(enhancedPool.back());enhancedPool.pop_back();}g.context->CopyResource(q.enhanced.texture.Get(),enhanced->texture.Get());q.nrApplied=true;}readyImages.push_back(std::move(q));
+   q.generated=generatedFrame;q.id=id;q.a=a;q.b=b;q.position=position;q.sourceTime=sourceTime;q.scene=currentScene;
+   // Readiness as if the source had been taken on arrival: the mailbox wait while
+   // the queue was full is a slot, not a latency requirement (it would feed back).
+   q.nominal=nominalDisplayTime(pairClock,generatedFrame,position,pairSpanUsed);q.readyAt=now()-pairTakeDelay;
+   if(contentPacing){latencyTarget.observe(q.readyAt,q.readyAt-q.nominal);needQueueMaxMs=std::max(needQueueMaxMs,(q.readyAt-q.nominal)*1000);}if(enhanced){if(enhancedPool.empty())q.enhanced.create(g.device.Get(),w,h);else{q.enhanced=std::move(enhancedPool.back());enhancedPool.pop_back();}g.context->CopyResource(q.enhanced.texture.Get(),enhanced->texture.Get());q.nrApplied=true;}readyImages.push_back(std::move(q));
   };
   Comparison comparison;uint64_t pairId=0,sourceIds[2]{};bool autoExported=false,autoRecorded=false,autoAnalysis=false;std::filesystem::path exportedAnalysis;HANDLE analysisExporter=nullptr;bool displayedGenerated=false;uint64_t displayedId=0,displayedA=0,displayedB=0;double displayedPosition=0;
   std::string status="Ready. Select a capture device or start a test source.";Packet packet;double previousArrival=0,pairArrival=0,pairInterval=1./30,displaySourceTime=0;
@@ -353,7 +380,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
    lastContentAt=0;lastDebugSettings=settingsJson();auto meta="{\"build\":\"0.2.0-preview.20\",\"gpu\":"+Diagnostics::quote(gpu.name)+",\"cpu\":"+Diagnostics::quote(systemTelemetry.cpuName)+",\"logical_processors\":"+std::to_string(systemTelemetry.threads)+",\"settings\":"+lastDebugSettings+",\"timing_note\":\"App latency excludes capture hardware and scanout. CPU/GPU totals include other apps. NR GPU phases use D3D12 timestamps; worker time also includes GPU waits. OCR/MT times include IPC; displayed caption delay includes queues and reading hold.\"}";
    diagnostics.start(root/L"logs",meta,debugFrames,debugText,debugDuration);
   };
-  auto resetPipeline=[&]{ecoNeedsSubmit=ecoWaiting=rawFgDone=enhancedFgDone=displayedEco=false;lastNrFrames=0;nrFps=0;enhancedVfg.reset();freezePreview=false;subtitles.reset();retireEnhancer();analysis.finish("Source or settings changed");analysis.cancelPending();comparison.clear();readyImages.clear();imagePool.clear();enhancedPool.clear();pacer.reset();displayVerification.clearHistory();g.context->PSSetShaderResources(0,0,nullptr);vfg.reset();vfgInitialized=false;havePrevious=false;pending=false;initFailed=false;gpuMs=-1;displayed=nullptr;current=0;previousArrival=0;};
+  auto resetPipeline=[&]{ecoNeedsSubmit=ecoWaiting=rawFgDone=enhancedFgDone=displayedEco=false;lastNrFrames=0;nrFps=0;enhancedVfg.reset();freezePreview=false;subtitles.reset();retireEnhancer();analysis.finish("Source or settings changed");analysis.cancelPending();comparison.clear();readyImages.clear();imagePool.clear();enhancedPool.clear();pacer.reset();latencyTarget.reset();pairSpan.reset();previousClock=0;enhancedImages.clear();displayVerification.clearHistory();g.context->PSSetShaderResources(0,0,nullptr);vfg.reset();vfgInitialized=false;havePrevious=false;pending=false;initFailed=false;gpuMs=-1;displayed=nullptr;current=0;previousArrival=0;};
   auto stopSource=[&]{subtitleWindowOverlay.stop();if(gameOverlay.active())leaveGameOverlay();pcCapture.stop();if(suspendedEffects){fg=restoreFg;nrControls.enabled=restoreNr;suspendedEffects=false;}isWindowCapture=false;displayAwake.update(false);localVideo.stop();isLocalVideo=false;subtitleAutoPaused=false;subtitleWarmupOptout=false;acceptedFileEpoch=0;demoRun=false;if(demo.joinable()){demo.request_stop();demo.join();}capture.stop();live=false;isDemo=false;activeVideoName.clear();resetPipeline();mailbox.clear();lastRaw=lastUnique=0;};
   auto startDemo=[&]{stopSource();isDemo=true;live=true;demoRun=true;status="TEST SOURCE: 30 unique frames inside a 60 Hz stream. Synthetic input.";
    const bool largeDemo=test1440;
@@ -386,7 +413,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
    else if(auto error=CommDlgExtendedError())status="Video picker error: "+std::to_string(error);
   };
   auto startCapture=[&]{stopSource();if(devices.empty()){status="No DirectShow capture device found.";return;}try{DirectShowCapture::Options o;o.deviceMoniker=devices[selected].monikerDisplayName;o.enableAudio=true;o.audioOutputMoniker=outputs[audioOutput].monikerDisplayName;o.audioVolume=audioVolume;o.audioMuted=audioMuted;if(resolution>0&&resolution<=int(resolutions.size())){auto mode=resolutions[resolution-1];o.desiredWidth=mode.width;o.desiredHeight=mode.height;o.desiredFrameRate=requestedFps;}
-    capture.start([&](const auto& f){mailbox.ingest(f);},o);live=true;status="Capture running: "+devices[selected].friendlyName;log(status);
+    capture.start([&](const auto& f){mailbox.ingest(f,0,true);},o);live=true;status="Capture running: "+devices[selected].friendlyName;log(status);
    }catch(const std::exception& e){status=e.what();log(status);}};
   auto startPcCapture=[&](HWND target){
    stopSource();try{DWORD pid=0;GetWindowThreadProcessId(target,&pid);if(!IsWindow(target)||pid!=selectedPcProcess)throw std::runtime_error("Window list changed; refresh and select it again");
@@ -444,20 +471,61 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
   if(!uiPreview&&args.find(L"--fullscreen-output")!=std::wstring::npos&&!fullscreen)SendMessageW(window,WM_KEYDOWN,VK_F11,0);
   if(args.find(L"--fullscreen-stats")!=std::wstring::npos)fullscreenStats=true;
   log("FrameLab started GPU="+std::string(gpu.name)+" quality="+std::to_string(quality)+" vsync="+std::to_string(vsync));
+  log(std::string("Output pacing: ")+(contentPacing?"content clock + latency target (v4)":"legacy free-running cadence"));log(std::string("VFG input upload: ")+(cpuVfgUpload?"system memory":"GPU texture"));
+  // Opt-in A/B: scheduling priority of this D3D11 device's GPU work against other
+  // GPU clients (OBS compositor/encoder). -7..7; positive values may need the
+  // increase-base-priority privilege, so the result is logged, never assumed.
+  if(!argument(L"--gpu-priority").empty()){
+   const INT priority=std::clamp(_wtoi(argument(L"--gpu-priority").c_str()),-7,7);ComPtr<IDXGIDevice> dxgiDevice;
+   const HRESULT hr=SUCCEEDED(g.device.As(&dxgiDevice))?dxgiDevice->SetGPUThreadPriority(priority):E_NOINTERFACE;
+   INT applied=0;if(dxgiDevice)dxgiDevice->GetGPUThreadPriority(&applied);
+   log("GPU thread priority requested="+std::to_string(priority)+" hr=0x"+[&]{char b[16];snprintf(b,sizeof(b),"%08lx",static_cast<unsigned long>(hr));return std::string(b);}()+" applied="+std::to_string(applied));
+  }
   if(!argument(L"--debug-seconds").empty()){debugDuration=std::clamp(_wtoi(argument(L"--debug-seconds").c_str()),5,900);debugText=args.find(L"--debug-text")!=std::wstring::npos;startDebug();}
   else if(args.find(L"--debug-start")!=std::wstring::npos){debugDuration=0;debugFrames=args.find(L"--debug-no-frames")==std::wstring::npos;debugText=args.find(L"--debug-no-text")==std::wstring::npos;startDebug();}
-  GpuPollWait gpuPollWait;
+  GpuPollWait gpuPollWait;auto pollWait=[&]{const double started=now();gpuPollWait.wait();const double waited=(now()-started)*1000;loopWaitMs+=waited;loopWaitMaxMs=std::max(loopWaitMaxMs,waited);};
   bool autoOverlayStarted=false;
   auto renderFrame=[&]{
    if(frameBusy||!running)return;
    frameBusy=true;struct FrameGuard{~FrameGuard(){frameBusy=false;}} frameGuard;
-   const double loopNow=now();if(loopPrevious>0)loopGapMaxMs=std::max(loopGapMaxMs,(loopNow-loopPrevious)*1000);loopPrevious=loopNow;
+   const double loopNow=now();if(loopPrevious>0)loopGapMaxMs=std::max(loopGapMaxMs,(loopNow-loopPrevious)*1000);loopPrevious=loopNow;++loopIterations;
    if(stopAfter>0&&now()-start>stopAfter){running=false;return;}
    if(resized){resized=false;const auto rw=resizeW,rh=resizeH;if(rw&&rh)g.resize(rw,rh);}
    if(IsIconic(window))return;
    if(suspendedEffects){fg=false;nrControls.enabled=false;}
    if(!nrHardware.supports(nrControls.runtime))nrControls.enabled=false;
    const bool ecoActive=nrControls.enabled&&nrControls.economy;
+   // Content pacing, standard order (source > FG > NR): NR is the throughput limit,
+   // so its result is taken and the next image submitted as soon as possible,
+   // also between the slower parts of an iteration (capture upload, UI, Present).
+   const bool decoupledNr=contentPacing&&fg&&!ecoActive;
+   auto recycleQueued=[&](QueuedImage& skipped){imagePool.push_back(std::move(skipped.image));if(skipped.nrApplied)enhancedPool.push_back(std::move(skipped.enhanced));};
+   auto takeNr=[&](bool allowed,double dueTime){
+    if(ecoActive||freezePreview||!enhancer||!allowed||!enhancer->take())return;
+    auto timing=enhancer->timings();++nrTakes;nrTakeWaitMs+=std::max(0.f,timing.readyToTakeMs);nrBusyMs+=std::max(0.f,timing.submitToReadyMs);
+    // Readiness as if NR had been free when the image was queued; time spent
+    // waiting behind the previous image is a slot, not a latency requirement.
+    if(contentPacing&&fg&&nrPending.readyAt>=0&&timing.submitToReadyMs>=0){const double need=nrPending.readyAt+timing.submitToReadyMs/1000-nrPending.nominal;latencyTarget.observe(dueTime,need);needNrMaxMs=std::max(needNrMaxMs,need*1000);}diagnostics.event("nr_complete",{{"frame_id",double(nrPending.id)},{"generated",double(nrPending.generated)},{"worker_ms",enhancer->processingMs()},{"submit_to_ready_ms",timing.submitToReadyMs},{"ready_to_take_ms",timing.readyToTakeMs},{"prepare_gpu_ms",timing.gpu.prepareGpuMs},{"inference_gpu_ms",timing.gpu.inferenceGpuMs},{"finish_gpu_ms",timing.gpu.finishGpuMs}});
+    if(nrControls.enabled&&!nrDiscardPending&&decoupledNr){
+     QueuedImage q{};q.generated=nrPending.generated;q.id=nrPending.id;q.a=nrPending.a;q.b=nrPending.b;q.scene=nrPending.scene;q.position=nrPending.position;q.sourceTime=nrPending.sourceTime;q.nominal=nrPending.nominal;q.readyAt=nrPending.readyAt;
+     if(imagePool.empty())q.image.create(g.device.Get(),w,h);else{q.image=std::move(imagePool.back());imagePool.pop_back();}
+     if(enhancedPool.empty())q.enhanced.create(g.device.Get(),w,h);else{q.enhanced=std::move(enhancedPool.back());enhancedPool.pop_back();}
+     g.context->CopyResource(q.image.texture.Get(),enhancer->original.texture.Get());nrConvert.copy(g,enhancer->result.view.Get(),q.enhanced,w,h);q.nrApplied=true;
+     enhancedImages.push_back(std::move(q));
+    }
+    else if(nrControls.enabled&&!nrDiscardPending){g.context->CopyResource(presentedImage.texture.Get(),enhancer->original.texture.Get());displayed=enhancer->original.view.Get();newContent=true;newGenerated=nrPending.generated;displaySourceTime=nrPending.sourceTime;displayedGenerated=nrPending.generated;displayedId=nrPending.id;displayedA=nrPending.a;displayedB=nrPending.b;displayedPosition=nrPending.position;displayedScene=nrPending.scene;displayedNominal=nrPending.nominal;}
+    else nrReset=true;
+    nrDiscardPending=false;
+   };
+   auto submitDecoupledNr=[&]{
+    if(!decoupledNr||freezePreview||!nrControls.enabled||!enhancer||readyImages.empty()||enhancer->state()!=Enhancer::State::Idle||enhancedImages.size()>=3)return;
+    presentationDrops+=dropSuperseded(readyImages,now(),[&](const QueuedImage& image){return latencyTarget.deadline(image.nominal);},recycleQueued,6);
+    auto q=std::move(readyImages.front());readyImages.pop_front();const bool reset=nrHistory.needsReset(q.scene,q.sourceTime,nrReset||!nrControls.motion);
+    if(enhancer->submit(q.image.texture.Get(),reset,nrControls.motion)){nrSubmittedAt=now();nrQueueWaitMs=(nrSubmittedAt-q.sourceTime)*1000;diagnostics.event("nr_submit",{{"frame_id",double(q.id)},{"generated",double(q.generated)},{"reset",double(reset)},{"capture_to_submit_ms",nrQueueWaitMs}});nrPending=std::move(q);imagePool.push_back(std::move(nrPending.image));nrHistory.submitted(nrPending.scene,nrPending.sourceTime,reset);nrReset=false;}
+    else recycleQueued(q);
+   };
+   auto pumpNr=[&]{if(!decoupledNr||!nrControls.enabled||nrDiscardPending)return;takeNr(true,now());submitDecoupledNr();};
+   auto pumpNrInsideIntake=[&]{try{pumpNr();}catch(const std::exception& e){nrFailure=e.what();log("NR disabled: "+nrFailure);nrControls.enabled=false;retireEnhancer();}};
    if(ecoActive!=pipelineEco){resetPipeline();pipelineEco=ecoActive;log(ecoActive?"NR order: source > NR > FG (eco)":"NR order: source > FG > NR (standard)");}
    if(legacyOutputWait&&g.waitable)presentationPermit=WaitForSingleObject(g.waitable,20)==WAIT_OBJECT_0;
    if(subtitleStartupPending){const auto capability=ocrSetup.snapshot();if(subtitleSettings.ocrEngine==0||capability.available>=0){subtitleStartupPending=false;subtitleSettings.enabled=subtitleSettings.ocrEngine==0?rapidOcrReady:capability.available==1;subtitles.configure(subtitleSettings);}}
@@ -478,13 +546,14 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
     std::wstring command=python+L" \""+(root.parent_path()/L"tools"/L"export_analysis.py").wstring()+L"\" \""+analysis.folder.wstring()+L"\"";STARTUPINFOW si{sizeof(si)};si.dwFlags=STARTF_USESHOWWINDOW;si.wShowWindow=SW_HIDE;PROCESS_INFORMATION pi{};
     if(CreateProcessW(nullptr,command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,root.parent_path().c_str(),&si,&pi)){CloseHandle(pi.hThread);analysisExporter=pi.hProcess;exportedAnalysis=analysis.folder;}else{status="Clip exporter could not start: "+std::to_string(GetLastError());exportedAnalysis=analysis.folder;}
    }
-   auto startAnalysis=[&]{try{if(analysisExporter){status="Wait for the previous clips to finish exporting";return;}if(!live||!w||!h){status="Start a source before recording";return;}analysis.backendName=vfg.name();analysis.pipelineSettings=settingsJson();analysis.outputScheduler=legacyOutputWait?"legacy-display-wait":"independent-gpu-pump-content-deadline";analysis.start(root,isDemo?"Test/file source":devices[selected].friendlyName,w,h,quality,multiplier,automaticCuts,vsync,mailbox.dedup,mailbox.threshold,gpu.name,fg,inFps,contentFps);subtitleSettings.save(analysis.folder/L"subtitle-settings.txt");nrControls.save(analysis.folder/L"nr-settings.txt");analysis.settings(settingsJson());}catch(const std::exception& e){status=e.what();analysis.startError(status);log("Recording start failed: "+status);}};
+   auto startAnalysis=[&]{try{if(analysisExporter){status="Wait for the previous clips to finish exporting";return;}if(!live||!w||!h){status="Start a source before recording";return;}analysis.backendName=vfg.name();analysis.pipelineSettings=settingsJson();analysis.outputScheduler=legacyOutputWait?"legacy-display-wait":contentPacing?"content-clock-latency-target":"independent-gpu-pump-content-deadline";analysis.start(root,isDemo?"Test/file source":devices[selected].friendlyName,w,h,quality,multiplier,automaticCuts,vsync,mailbox.dedup,mailbox.threshold,gpu.name,fg,inFps,contentFps);subtitleSettings.save(analysis.folder/L"subtitle-settings.txt");nrControls.save(analysis.folder/L"nr-settings.txt");analysis.settings(settingsJson());}catch(const std::exception& e){status=e.what();analysis.startError(status);log("Recording start failed: "+status);}};
    if(!autoAnalysis&&t-start>3&&args.find(L"--record-analysis")!=std::wstring::npos&&w&&h){startAnalysis();autoAnalysis=true;}
 
    if(isWindowCapture&&!pcCapture.active()){status=pcCapture.error();live=false;if(gameOverlay.active())leaveGameOverlay();}
    if(isWindowCapture&&!pcSubtitlesOnly&&pcCapture.frames()&&!autoOverlayStarted&&args.find(L"--game-overlay")!=std::wstring::npos){autoOverlayStarted=true;imageOnly=gameOverlay.start(window,pcCapture.target(),status);fullscreen=false;}
    auto error=capture.consumeLastError();if(!error.empty()){status=error;log(status);}
    {std::lock_guard lock(replayErrorMutex);if(!replayError.empty()){status="Replay failed: "+replayError;log(status);replayError.clear();live=false;}}
+   pumpNr();
    try{
   if(pending){if(!rawFgDone)rawFgDone=vfg.ready();if(ecoActive&&!enhancedFgDone)enhancedFgDone=enhancedVfg.ready();}
   if(pending&&rawFgDone&&(!ecoActive||enhancedFgDone)){comparison.backendName=vfg.name();comparison.capture(g,originals[1-current],generated,originals[current],w,h,++pairId,sourceIds[1-current],sourceIds[current],pairInterval*1000,quality,double(generatedIndex)/multiplier);
@@ -492,26 +561,34 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
    analysis.generated(g,generated,w,h,pairId,sourceIds[1-current],sourceIds[current],double(generatedIndex)/multiplier);
    comparison.record(g,root,pairArrival);
    if(!autoExported&&pairId>=15&&args.find(L"--export-pair")!=std::wstring::npos){log("Comparison exported: "+comparison.save(g,root).string());autoExported=true;}
-   pending=false;rawFgDone=enhancedFgDone=false;gpuMs=vfg.useRife?-1:vfg.gpuMs()+(ecoActive?enhancedVfg.gpuMs():0);
+   pending=false;rawFgDone=enhancedFgDone=false;gpuMs=vfg.useRife?-1:vfg.gpuMs()+(ecoActive?enhancedVfg.gpuMs():0);{const auto timing=vfg.vfgTiming();if(timing.runMs>0){vfgRunMs+=timing.runMs;vfgRunMaxMs=(std::max)(vfgRunMaxMs,double(timing.runMs));vfgFinishMs+=timing.unmapMs;++vfgRuns;}}
    enqueueImage(generated,true,pairId,sourceIds[1-current],sourceIds[current],double(generatedIndex)/multiplier,pairArrival,ecoActive?&enhancedGenerated:nullptr);
    if(generatedIndex<unsigned(multiplier-1)){++generatedIndex;vfg.generate(current,false,generatedIndex,multiplier);if(ecoActive)enhancedVfg.generate(current,false,generatedIndex,multiplier);pending=true;}
    else enqueueImage(originals[current],false,sourceIds[current],sourceIds[current],sourceIds[current],0,pairArrival,ecoActive?&enhancedOriginals[current]:nullptr);
   }
     // Never overwrite a texture while its generated frame or real partner is pending.
-    if(!freezePreview&&!pending&&!ecoNeedsSubmit&&!ecoWaiting&&readyImages.size()<2&&mailbox.take(packet)){
+    // Content pacing holds images until their deadline, so the queue is deeper by
+    // design; admitting a source frame only below two queued images would then
+    // let the next capture overwrite it in the mailbox (a lost source frame).
+    const bool queueAccepts=contentPacing?readyImages.size()+enhancedImages.size()+size_t(std::max(2,multiplier))<=6:readyImages.size()<2;
+    if(!freezePreview&&!pending&&!ecoNeedsSubmit&&!ecoWaiting&&queueAccepts&&mailbox.take(packet)){const double intakeStarted=now();
      if(isLocalVideo&&packet.sourceEpoch!=acceptedFileEpoch){resetPipeline();acceptedFileEpoch=packet.sourceEpoch;}
      currentScene=packet.scene;
      if(packet.w!=w||packet.h!=h){resetPipeline();w=packet.w;h=packet.h;for(auto& tex:originals)tex.create(g.device.Get(),w,h);for(auto& tex:enhancedOriginals)tex={};enhancedGenerated={};presentedEnhanced={};generated.create(g.device.Get(),w,h);presentedImage.create(g.device.Get(),w,h);log("Input size "+std::to_string(w)+"x"+std::to_string(h));}
      if(fg&&!vfgInitialized&&!initFailed){status=std::string("Loading ")+vfg.name();log(status);vfg.initialize(g.device.Get(),generated.texture.Get(),w,h,unsigned(quality),root/L"runtime",automaticCuts);vfgInitialized=true;havePrevious=false;status=std::string(vfg.name())+" active | "+std::to_string(w)+" x "+std::to_string(h);log(status);}
      if(ecoActive&&!enhancedOriginals[0].texture){for(auto& tex:enhancedOriginals)tex.create(g.device.Get(),w,h);enhancedGenerated.create(g.device.Get(),w,h);presentedEnhanced.create(g.device.Get(),w,h);}
      if(ecoActive&&fg&&vfgInitialized&&!havePrevious&&!ecoWaiting){enhancedVfg.selectBackend(vfg.backend());enhancedVfg.initialize(g.device.Get(),enhancedGenerated.texture.Get(),w,h,unsigned(quality),root/L"runtime",automaticCuts);}
-     current=1-current;sourceIds[current]=packet.serial;g.context->UpdateSubresource(originals[current].texture.Get(),0,nullptr,packet.data.data(),w*4,0);
-     if(fg&&vfgInitialized)vfg.upload(packet.data.data(),current);
+     current=1-current;sourceIds[current]=packet.serial;{const double started=now();g.context->UpdateSubresource(originals[current].texture.Get(),0,nullptr,packet.data.data(),w*4,0);intakeCopyMs+=(now()-started)*1000;}pumpNrInsideIntake();
+     // The frame is already on the GPU: copy it there instead of a second, blocking
+     // 15 MB transfer from system memory (same path as the eco order; tested equal).
+     if(fg&&vfgInitialized){const double started=now();if(cpuVfgUpload)vfg.upload(packet.data.data(),current);else vfg.upload(originals[current].texture.Get(),current);intakeUploadMs+=(now()-started)*1000;pumpNrInsideIntake();}
      pairArrival=packet.received;pairInterval=havePrevious?std::clamp(packet.received-previousArrival,1./120,.1):1./30;
+     pairClock=packet.clock;pairTakeDelay=std::max(0.,now()-packet.received);sourceLagMaxMs=std::max(sourceLagMaxMs,(packet.received-packet.clock)*1000);pairSpanUsed=havePrevious&&packet.received-previousArrival<.12?pairSpan.cap(std::clamp(packet.clock-previousClock,1./120,.1)):1./30;
      if(ecoActive){ecoNeedsSubmit=true;}
-     else if(fg&&vfgInitialized&&havePrevious&&packet.received-previousArrival<.12){generatedIndex=1;vfg.generate(current,false,generatedIndex,multiplier);pending=true;}
+     else if(fg&&vfgInitialized&&havePrevious&&packet.received-previousArrival<.12){generatedIndex=1;const double started=now();vfg.generate(current,false,generatedIndex,multiplier);intakeGenerateMs+=(now()-started)*1000;pending=true;}
      else enqueueImage(originals[current],false,packet.serial,packet.serial,packet.serial,0,packet.received);
-     if(!ecoActive){havePrevious=true;previousArrival=packet.received;}
+     if(!ecoActive){havePrevious=true;previousArrival=packet.received;previousClock=packet.clock;}
+     loopIntakeMs+=(now()-intakeStarted)*1000;
     }
    }catch(const std::exception& e){status=std::string("VFG disabled: ")+e.what();log(status);fg=false;initFailed=true;pending=false;displayedEco=false;rawFgDone=enhancedFgDone=false;enhancedVfg.reset();readyImages.clear();vfg.reset();vfgInitialized=false;havePrevious=false;displayed=originals[current].view.Get();}
    // Keep advancing completed GPU work while the previous presentation is
@@ -523,7 +600,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
     // A repeated video image needs no redraw. Keep controls responsive at 60 Hz,
     // but leave the rest of the CPU/GPU budget for new interpolation phases.
     if((!imageDue&&time-lastDraw<1./60)||(!uiPreview&&g.waitable&&WaitForSingleObject(g.waitable,0)!=WAIT_OBJECT_0)){
-     gpuPollWait.wait();return;
+     pollWait();return;
     }
    }
    retiringEnhancers.erase(std::remove_if(retiringEnhancers.begin(),retiringEnhancers.end(),[](const auto& nr){return nr->stopped();}),retiringEnhancers.end());
@@ -539,7 +616,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
      if(fg&&vfgInitialized)enhancedVfg.upload(enhancedOriginals[current].texture.Get(),current);
      if(fg&&vfgInitialized&&havePrevious&&pairArrival-previousArrival<.12){generatedIndex=1;vfg.generate(current,false,generatedIndex,multiplier);enhancedVfg.generate(current,false,generatedIndex,multiplier);pending=true;rawFgDone=enhancedFgDone=false;}
      else enqueueImage(originals[current],false,sourceIds[current],sourceIds[current],sourceIds[current],0,pairArrival,&enhancedOriginals[current]);
-     havePrevious=true;previousArrival=pairArrival;
+     havePrevious=true;previousArrival=pairArrival;previousClock=pairClock;
     }
     if(ecoNeedsSubmit&&enhancer->state()==Enhancer::State::Idle){
      const bool reset=nrHistory.needsReset(currentScene,pairArrival,nrReset||!nrControls.motion);
@@ -554,20 +631,33 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
    // to every display interval and keeps the GPU pump independent of redraws.
    if(!legacyNrScheduling&&!presentationPermit)presentationPermit=uiPreview||!g.waitable||WaitForSingleObject(g.waitable,0)==WAIT_OBJECT_0;
    const bool displayReady=legacyNrScheduling||presentationPermit;
-   const bool outputDue=!fg||pacer.due(now());
-   if(!ecoActive&&!freezePreview&&enhancer&&(legacyNrScheduling||!nrControls.enabled||(displayReady&&outputDue))&&enhancer->take()){
-    auto timing=enhancer->timings();diagnostics.event("nr_complete",{{"frame_id",double(nrPending.id)},{"generated",double(nrPending.generated)},{"worker_ms",enhancer->processingMs()},{"submit_to_ready_ms",timing.submitToReadyMs},{"ready_to_take_ms",timing.readyToTakeMs},{"prepare_gpu_ms",timing.gpu.prepareGpuMs},{"inference_gpu_ms",timing.gpu.inferenceGpuMs},{"finish_gpu_ms",timing.gpu.finishGpuMs}});
-    if(nrControls.enabled&&!nrDiscardPending){g.context->CopyResource(presentedImage.texture.Get(),enhancer->original.texture.Get());displayed=enhancer->original.view.Get();newContent=true;newGenerated=nrPending.generated;displaySourceTime=nrPending.sourceTime;displayedGenerated=nrPending.generated;displayedId=nrPending.id;displayedA=nrPending.a;displayedB=nrPending.b;displayedPosition=nrPending.position;displayedScene=nrPending.scene;}
-    else nrReset=true;
-    nrDiscardPending=false;
-   }
+   // Legacy: one free-running cadence for every image. Content pacing: each image
+   // is due at its own deadline (nominal source time + latency target).
+   const double dueTime=now();
+   const bool outputDue=!fg||(contentPacing?!readyImages.empty()&&dueTime>=latencyTarget.deadline(readyImages.front().nominal):pacer.due(dueTime));
+   const bool nrOutputDue=!fg||(contentPacing?dueTime>=latencyTarget.deadline(nrPending.nominal):pacer.due(dueTime));
+   takeNr(legacyNrScheduling||!nrControls.enabled||decoupledNr||(displayReady&&nrOutputDue),dueTime);
    const bool nrActive=!ecoActive&&nrControls.enabled&&enhancer&&enhancer->state()!=Enhancer::State::Loading;
    if(!freezePreview&&nrActive&&enhancer->state()==Enhancer::State::Idle&&nrReset&&readyImages.empty()&&displayed){
-    nrPending.generated=displayedGenerated;nrPending.id=displayedId;nrPending.a=displayedA;nrPending.b=displayedB;nrPending.position=displayedPosition;nrPending.sourceTime=displaySourceTime;nrPending.scene=displayedScene;
+    nrPending.generated=displayedGenerated;nrPending.id=displayedId;nrPending.a=displayedA;nrPending.b=displayedB;nrPending.position=displayedPosition;nrPending.sourceTime=displaySourceTime;nrPending.scene=displayedScene;nrPending.nominal=displayedNominal;nrPending.readyAt=-1;
     if(enhancer->submit(presentedImage.texture.Get(),true,nrControls.motion)){nrSubmittedAt=now();nrReset=false;nrHistory.submitted(displayedScene,displaySourceTime,true);}
    }
-   if(!freezePreview&&!readyImages.empty()&&(nrActive?((!legacyNrScheduling||outputDue)&&enhancer->state()==Enhancer::State::Idle):(displayReady&&outputDue))){
-   if(nrActive){
+   if(!enhancedImages.empty()&&(!decoupledNr||!nrControls.enabled)){for(auto& q:enhancedImages)recycleQueued(q);enhancedImages.clear();}
+   if(decoupledNr&&!freezePreview&&displayReady&&!newContent&&!enhancedImages.empty()){
+    presentationDrops+=dropSuperseded(enhancedImages,now(),[&](const QueuedImage& image){return latencyTarget.deadline(image.nominal);},recycleQueued,4);
+    if(now()>=latencyTarget.deadline(enhancedImages.front().nominal)){
+     auto q=std::move(enhancedImages.front());enhancedImages.pop_front();
+     if(!presentedEnhanced.texture)presentedEnhanced.create(g.device.Get(),w,h);
+     g.context->CopyResource(presentedImage.texture.Get(),q.image.texture.Get());g.context->CopyResource(presentedEnhanced.texture.Get(),q.enhanced.texture.Get());
+     displayed=presentedImage.view.Get();displayedEco=true;newContent=true;newGenerated=q.generated;displaySourceTime=q.sourceTime;
+     displayedGenerated=q.generated;displayedId=q.id;displayedA=q.a;displayedB=q.b;displayedPosition=q.position;displayedScene=q.scene;displayedNominal=q.nominal;recycleQueued(q);
+    }
+   }
+   if(!freezePreview&&!readyImages.empty()&&(nrActive?((!legacyNrScheduling||outputDue)&&enhancer->state()==Enhancer::State::Idle&&(!decoupledNr||enhancedImages.size()<3)):(displayReady&&outputDue))){
+   if(contentPacing&&fg){
+    // An image is obsolete once its successor is already due.
+    presentationDrops+=dropSuperseded(readyImages,now(),[&](const QueuedImage& image){return latencyTarget.deadline(image.nominal);},recycleQueued,6);
+   }else if(nrActive){
     auto recycle=[&](auto& skipped){imagePool.push_back(std::move(skipped.image));};
     if(legacyNrTrim){if(readyImages.size()>2)while(readyImages.size()>1){recycle(readyImages.front());readyImages.pop_front();++presentationDrops;}}
     else presentationDrops+=trimNrQueue(readyImages,fg?multiplier:1,mailbox.sourceInterval.load(),now(),recycle);
@@ -579,10 +669,10 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
     }else{
     g.context->CopyResource(presentedImage.texture.Get(),q.image.texture.Get());displayed=presentedImage.view.Get();displayedEco=q.nrApplied;if(q.nrApplied){g.context->CopyResource(presentedEnhanced.texture.Get(),q.enhanced.texture.Get());enhancedPool.push_back(std::move(q.enhanced));}
     newContent=true;newGenerated=q.generated;displaySourceTime=q.sourceTime;
-    displayedGenerated=q.generated;displayedId=q.id;displayedA=q.a;displayedB=q.b;displayedPosition=q.position;displayedScene=q.scene;imagePool.push_back(std::move(q.image));
+    displayedGenerated=q.generated;displayedId=q.id;displayedA=q.a;displayedB=q.b;displayedPosition=q.position;displayedScene=q.scene;displayedNominal=q.nominal;imagePool.push_back(std::move(q.image));
     }
    }
-   if(t-lastStats>=1){saveLiveSession();double elapsed=t-lastStats;nrFps=float((nrHistory.frames>=lastNrFrames?nrHistory.frames-lastNrFrames:0)/elapsed);lastNrFrames=nrHistory.frames;auto raw=mailbox.raw.load(),uni=mailbox.unique.load();inFps=float((raw-lastRaw)/elapsed);contentFps=float((uni-lastUnique)/elapsed);outFps=float((totalContent-lastContent)/elapsed);presentFps=float((totalPresents-lastPresents)/elapsed);genFps=float((totalGenerated-lastGenerated)/elapsed);
+   if(t-lastStats>=1){const double statsStarted=now();saveLiveSession();double elapsed=t-lastStats;nrFps=float((nrHistory.frames>=lastNrFrames?nrHistory.frames-lastNrFrames:0)/elapsed);lastNrFrames=nrHistory.frames;auto raw=mailbox.raw.load(),uni=mailbox.unique.load();inFps=float((raw-lastRaw)/elapsed);contentFps=float((uni-lastUnique)/elapsed);outFps=float((totalContent-lastContent)/elapsed);presentFps=float((totalPresents-lastPresents)/elapsed);genFps=float((totalGenerated-lastGenerated)/elapsed);
     lastRaw=raw;lastUnique=uni;lastContent=totalContent;lastPresents=totalPresents;lastGenerated=totalGenerated;
     latency=-1;p95=-1;if(!latencySamples.empty()){float sum=0;for(float x:latencySamples)sum+=x;latency=sum/latencySamples.size();std::sort(latencySamples.begin(),latencySamples.end());p95=latencySamples[std::min(latencySamples.size()-1,size_t(std::ceil(latencySamples.size()*.95))-1)];latencySamples.clear();}
     gpu.poll();systemTelemetry.poll();auto previousMonitor=displayVerification.monitor;displayVerification.updateMonitor(g.swap.Get());if(previousMonitor!=displayVerification.monitor)log("Display mode: "+std::to_string(displayVerification.displayWidth)+"x"+std::to_string(displayVerification.displayHeight)+" @ "+std::to_string(displayVerification.displayHz)+" Hz");
@@ -595,35 +685,41 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
      auto currentSettings=settingsJson();if(currentSettings!=lastDebugSettings){diagnostics.settings(currentSettings);lastDebugSettings=currentSettings;}
      auto sub=subtitles.snapshot(isLocalVideo&&localSnapshot.paused);auto& sp=sub.performance;auto nt=enhancer?enhancer->timings():Enhancer::Timings{};
      RECT clientRect{};GetClientRect(window,&clientRect);
-     diagnostics.sample({{"window_foreground",double(GetForegroundWindow()==window)},{"window_fullscreen",double(fullscreen)},{"window_client_width",double(clientRect.right)},{"window_client_height",double(clientRect.bottom)},{"background_qos",double(backgroundQos)},{"presentation_wait_ms",presentationWaitMs},{"loop_gap_max_ms",loopGapMaxMs},{"present_cpu_total_ms",presentCpuMs},{"occluded_presents",double(occludedPresents)},{"input_fps",inFps},{"changed_fps",contentFps},{"output_submitted_fps",outFps},{"generated_fps",genFps},{"present_calls_fps",presentFps},{"os_confirmed_fps",dxgiRate},{"os_generated_fps",confirmedGenFps},{"display_hz",double(displayVerification.displayHz)},{"app_latency_mean_ms",latency},{"app_latency_p95_ms",p95},{"fg_gpu_ms",gpuMs},{"fg_backend",double(vfg.backend())},{"rife_worker_ms",vfg.useRife?vfg.processingMs():-1},{"gpu_percent",gpu.utilization},{"vram_used_mb",gpu.memoryMB},{"vram_free_mb",gpu.freeMemoryMB},{"gpu_temp_c",gpu.temp},{"gpu_power_w",gpu.power},{"cpu_system_percent",systemTelemetry.cpu},{"cpu_app_percent",systemTelemetry.appCpu},{"ram_used_mb",systemTelemetry.ramUsedMB},{"ram_total_mb",systemTelemetry.ramTotalMB},{"app_working_set_mb",systemTelemetry.appRamMB},{"app_private_mb",systemTelemetry.appPrivateMB},{"capture_drops",double(mailbox.dropped.load())},{"invalid_inputs",double(mailbox.invalid.load())},{"presentation_drops",double(presentationDrops)},{"output_queue",double(readyImages.size())},{"nr_enabled",double(nrControls.enabled)},{"nr_economy",double(nrControls.economy)},{"nr_evaluations_fps",nrFps},{"nr_state",enhancer?double(enhancer->state()):-1},{"nr_worker_ms",enhancer?enhancer->processingMs():-1},{"nr_submit_to_ready_ms",nt.submitToReadyMs},{"nr_ready_to_take_ms",nt.readyToTakeMs},{"nr_prepare_gpu_ms",nt.gpu.prepareGpuMs},{"nr_inference_gpu_ms",nt.gpu.inferenceGpuMs},{"nr_finish_gpu_ms",nt.gpu.finishGpuMs},{"nr_capture_to_submit_ms",nrQueueWaitMs},{"nr_history_resets",double(nrHistory.resets)},{"nr_frames",double(nrHistory.frames)},{"ocr_ms",sub.ocrMilliseconds},{"ocr_queue_ms",sp.ocrQueueMs},{"ocr_busy",double(sp.ocrBusy)},{"ocr_submitted",double(sp.submitted)},{"ocr_completed",double(sp.ocrCompleted)},{"ocr_superseded",double(sp.ocrSuperseded)},{"ocr_errors",double(sp.ocrErrors)},{"translation_ms",sp.translationMs},{"translation_queue_ms",sp.translationQueueMs},{"translation_busy",double(sp.translationBusy)},{"translations",double(sp.translations)},{"translation_cache_hits",double(sp.cacheHits)},{"translation_drops",double(sp.translationDrops)},{"translation_errors",double(sp.translationErrors)},{"caption_display_delay_ms",sp.displayLatencyMs},{"captions_shown",double(sp.shown)},{"caption_drops",double(sp.captionDrops)},{"subtitle_queue",double(sub.pending)},{"model_load_ms",sp.modelLoadMs},{"model_loading",double(sub.loading)},{"log_dropped_rows",double(diagnostics.dropped())}});
+     diagnostics.sample({{"window_foreground",double(GetForegroundWindow()==window)},{"window_fullscreen",double(fullscreen)},{"window_client_width",double(clientRect.right)},{"window_client_height",double(clientRect.bottom)},{"background_qos",double(backgroundQos)},{"presentation_wait_ms",presentationWaitMs},{"loop_gap_max_ms",loopGapMaxMs},{"present_cpu_total_ms",presentCpuMs},{"occluded_presents",double(occludedPresents)},{"input_fps",inFps},{"changed_fps",contentFps},{"output_submitted_fps",outFps},{"generated_fps",genFps},{"present_calls_fps",presentFps},{"os_confirmed_fps",dxgiRate},{"os_generated_fps",confirmedGenFps},{"display_hz",double(displayVerification.displayHz)},{"app_latency_mean_ms",latency},{"app_latency_p95_ms",p95},{"fg_gpu_ms",gpuMs},{"fg_backend",double(vfg.backend())},{"rife_worker_ms",vfg.useRife?vfg.processingMs():-1},{"gpu_percent",gpu.utilization},{"vram_used_mb",gpu.memoryMB},{"vram_free_mb",gpu.freeMemoryMB},{"gpu_temp_c",gpu.temp},{"gpu_power_w",gpu.power},{"cpu_system_percent",systemTelemetry.cpu},{"cpu_app_percent",systemTelemetry.appCpu},{"ram_used_mb",systemTelemetry.ramUsedMB},{"ram_total_mb",systemTelemetry.ramTotalMB},{"app_working_set_mb",systemTelemetry.appRamMB},{"app_private_mb",systemTelemetry.appPrivateMB},{"capture_drops",double(mailbox.dropped.load())},{"invalid_inputs",double(mailbox.invalid.load())},{"presentation_drops",double(presentationDrops)},{"output_queue",double(readyImages.size())},{"content_pacing",double(contentPacing)},{"pacing_target_ms",contentPacing?latencyTarget.value*1000:-1},{"pacing_target_rises",double(latencyTarget.rises)},{"source_clock_tracking",double(mailbox.clockTracking.load())},{"pacing_need_queue_max_ms",needQueueMaxMs},{"pacing_need_nr_max_ms",needNrMaxMs},{"source_lag_max_ms",sourceLagMaxMs},{"nr_finished_queue",double(enhancedImages.size())},{"shadow_lift_mode",double(shadowLift.control.mode)},{"scene_key",shadowLift.control.key},{"shadow_lift_applied",shadowLift.control.applied},{"nr_enabled",double(nrControls.enabled)},{"nr_economy",double(nrControls.economy)},{"nr_evaluations_fps",nrFps},{"nr_state",enhancer?double(enhancer->state()):-1},{"nr_worker_ms",enhancer?enhancer->processingMs():-1},{"nr_submit_to_ready_ms",nt.submitToReadyMs},{"nr_ready_to_take_ms",nt.readyToTakeMs},{"nr_prepare_gpu_ms",nt.gpu.prepareGpuMs},{"nr_inference_gpu_ms",nt.gpu.inferenceGpuMs},{"nr_finish_gpu_ms",nt.gpu.finishGpuMs},{"nr_capture_to_submit_ms",nrQueueWaitMs},{"nr_history_resets",double(nrHistory.resets)},{"nr_frames",double(nrHistory.frames)},{"ocr_ms",sub.ocrMilliseconds},{"ocr_queue_ms",sp.ocrQueueMs},{"ocr_busy",double(sp.ocrBusy)},{"ocr_submitted",double(sp.submitted)},{"ocr_completed",double(sp.ocrCompleted)},{"ocr_superseded",double(sp.ocrSuperseded)},{"ocr_errors",double(sp.ocrErrors)},{"translation_ms",sp.translationMs},{"translation_queue_ms",sp.translationQueueMs},{"translation_busy",double(sp.translationBusy)},{"translations",double(sp.translations)},{"translation_cache_hits",double(sp.cacheHits)},{"translation_drops",double(sp.translationDrops)},{"translation_errors",double(sp.translationErrors)},{"caption_display_delay_ms",sp.displayLatencyMs},{"captions_shown",double(sp.shown)},{"caption_drops",double(sp.captionDrops)},{"subtitle_queue",double(sub.pending)},{"model_load_ms",sp.modelLoadMs},{"model_loading",double(sub.loading)},{"log_dropped_rows",double(diagnostics.dropped())}});
     }
     const auto nrTiming=enhancer?enhancer->timings():Enhancer::Timings{};
-    csv<<std::fixed<<std::setprecision(3)<<t-start<<','<<inFps<<','<<contentFps<<','<<outFps<<','<<presentFps<<','<<genFps<<','<<latency<<','<<p95<<','<<gpuMs<<','<<gpu.utilization<<','<<gpu.memoryMB<<','<<mailbox.dropped<<','<<mailbox.invalid<<','<<dxgiRate<<','<<readyImages.size()<<','<<presentationDrops<<','<<confirmedGenFps<<','<<displayVerification.displayHz<<','<<pairInterval*1000<<','<<(enhancer?enhancer->processingMs():-1)<<','<<nrTiming.gpu.inferenceGpuMs<<','<<nrTiming.readyToTakeMs<<','<<loopGapMaxMs<<','<<presentCpuMs<<','<<(GetForegroundWindow()==window)<<','<<fullscreen<<','<<nrControls.enabled<<','<<nrControls.height<<','<<nrControls.passes<<','<<mailbox.sourceInterval.load()*1000<<','<<nrControls.economy<<','<<nrFps<<','<<vfg.backend()<<','<<(vfg.useRife?vfg.processingMs()+(ecoActive?enhancedVfg.processingMs():0):-1)<<','<<vfg.loading()<<std::endl;lastStats=t;
+    loopStatsMs=(now()-statsStarted)*1000;
+    csv<<std::fixed<<std::setprecision(3)<<t-start<<','<<inFps<<','<<contentFps<<','<<outFps<<','<<presentFps<<','<<genFps<<','<<latency<<','<<p95<<','<<gpuMs<<','<<gpu.utilization<<','<<gpu.memoryMB<<','<<mailbox.dropped<<','<<mailbox.invalid<<','<<dxgiRate<<','<<readyImages.size()<<','<<presentationDrops<<','<<confirmedGenFps<<','<<displayVerification.displayHz<<','<<pairInterval*1000<<','<<(enhancer?enhancer->processingMs():-1)<<','<<nrTiming.gpu.inferenceGpuMs<<','<<nrTiming.readyToTakeMs<<','<<loopGapMaxMs<<','<<presentCpuMs<<','<<(GetForegroundWindow()==window)<<','<<fullscreen<<','<<nrControls.enabled<<','<<nrControls.height<<','<<nrControls.passes<<','<<mailbox.sourceInterval.load()*1000<<','<<nrControls.economy<<','<<nrFps<<','<<vfg.backend()<<','<<(vfg.useRife?vfg.processingMs()+(ecoActive?enhancedVfg.processingMs():0):-1)<<','<<vfg.loading()<<','<<contentPacing<<','<<(contentPacing?latencyTarget.value*1000:-1)<<','<<latencyTarget.rises<<','<<mailbox.clockTracking.load()<<','<<needQueueMaxMs<<','<<needNrMaxMs<<','<<sourceLagMaxMs<<','<<enhancedImages.size()<<','<<shadowLift.control.mode<<','<<shadowLift.control.key<<','<<shadowLift.control.applied<<','<<loopIterations<<','<<loopWaitMs<<','<<loopWaitMaxMs<<','<<loopIntakeMs<<','<<loopDrawMs<<','<<loopStatsMs<<','<<nrTakes<<','<<(nrTakes?nrTakeWaitMs/nrTakes:-1.)<<','<<nrBusyMs<<','<<intakeCopyMs<<','<<intakeUploadMs<<','<<intakeGenerateMs<<','<<vfgRuns<<','<<(vfgRuns?vfgRunMs/vfgRuns:0)<<','<<vfgRunMaxMs<<','<<vfgFinishMs<<std::endl;lastStats=t;
    }
-   if(t==lastStats){presentationWaitMs=0;loopGapMaxMs=0;presentCpuMs=0;}
-   if(!legacyNrScheduling&&(!displayReady||(!newContent&&now()-lastDraw<1./60))){const auto waitStarted=now();gpuPollWait.wait();if(!displayReady)presentationWaitMs+=(now()-waitStarted)*1000;return;}
+   if(t==lastStats){presentationWaitMs=0;loopGapMaxMs=0;presentCpuMs=0;needQueueMaxMs=needNrMaxMs=sourceLagMaxMs=0;loopWaitMs=loopWaitMaxMs=loopIntakeMs=loopDrawMs=nrTakeWaitMs=nrBusyMs=intakeCopyMs=intakeUploadMs=intakeGenerateMs=vfgRunMs=vfgRunMaxMs=vfgFinishMs=0;loopIterations=nrTakes=vfgRuns=0;}
+   if(!legacyNrScheduling&&(!displayReady||(!newContent&&now()-lastDraw<1./60))){const auto waitStarted=now();pollWait();if(!displayReady)presentationWaitMs+=(now()-waitStarted)*1000;return;}
    // Fullscreen owns only its client cursor; never change the global ShowCursor counter.
    if(imageOnly)io.ConfigFlags|=ImGuiConfigFlags_NoMouseCursorChange;else io.ConfigFlags&=~ImGuiConfigFlags_NoMouseCursorChange;
    if(imageOnly&&GetForegroundWindow()==window){POINT p{};GetCursorPos(&p);if(WindowFromPoint(p)==window){
     const bool hide=hideOutputCursor();SetCursor(hide?nullptr:LoadCursor(nullptr,IDC_ARROW));
     if(hide!=reportedCursorHidden){CURSORINFO cursor{sizeof(cursor)};GetCursorInfo(&cursor);log(std::string("Fullscreen cursor ")+(hide?"idle / hidden":"moved / visible")+"; Windows flags="+std::to_string(cursor.flags));reportedCursorHidden=hide;}
    }}
-   ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();ImVec2 size=io.DisplaySize;float panel=showPanel?std::min(480.f,size.x*.62f):0.f;
-   auto toggleFreeze=[&]{if(!displayed)return;if(nrControls.enabled&&(!enhancer||!enhancer->hasResult))return;freezePreview=!freezePreview;if(freezePreview)frozenSubtitle=subtitles.snapshot();else{nrReset=true;nrDiscardPending=true;readyImages.clear();if(pipelineEco){havePrevious=false;}}log(std::string("NR comparison freeze=")+(freezePreview?"1":"0"));};
+   const double drawStarted=now();ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();ImVec2 size=io.DisplaySize;float panel=showPanel?std::min(480.f,size.x*.62f):0.f;
+   auto toggleFreeze=[&]{if(!displayed)return;if(nrControls.enabled&&(!enhancer||!enhancer->hasResult))return;freezePreview=!freezePreview;if(freezePreview)frozenSubtitle=subtitles.snapshot();else{nrReset=true;nrDiscardPending=true;readyImages.clear();enhancedImages.clear();if(pipelineEco){havePrevious=false;}}log(std::string("NR comparison freeze=")+(freezePreview?"1":"0"));};
    if(imageOnly&&freezePreview)toggleFreeze(); // A frozen comparison must not freeze the viewing output.
    if(ImGui::IsKeyPressed(ImGuiKey_F9)){if(diagnostics.active())diagnostics.stop();else if(!diagnostics.busy())startDebug();}
    if(ImGui::IsKeyPressed(ImGuiKey_F10))fullscreenStats=!fullscreenStats;
+   if(ImGui::IsKeyPressed(ImGuiKey_F5,false)){shadowLift.control.toggle();shadowLift.control.save(root/L"shadow-lift-settings.txt");shadowLift.toastUntil=t+1.8;log(std::string("Shadow lift mode=")+std::to_string(shadowLift.control.mode));}
    if(!imageOnly&&ImGui::IsKeyPressed(ImGuiKey_F8))toggleFreeze();
    if(FRAMELAB_WITH_NR&&nrHardware.supports(nrControls.runtime)&&nrControls.available(root)&&ImGui::IsKeyPressed(ImGuiKey_F6))nrControls.enabled=!nrControls.enabled;
    if(!imageOnly&&FRAMELAB_WITH_NR&&ImGui::IsKeyPressed(ImGuiKey_F7))nrControls.view=(nrControls.view+1)%3;
    if(nrControls.enabled!=nrWasEnabled){nrReset=true;if(!nrControls.enabled){nrDiscardPending=true;if(!freezePreview&&enhancer&&displayed==enhancer->original.view.Get())displayed=presentedImage.view.Get();}nrWasEnabled=nrControls.enabled;}
    const auto displayEnhancement=nrControls.enabled?(displayedEco?presentedEnhanced.view.Get():(enhancer&&enhancer->hasResult&&displayed==enhancer->original.view.Get()?enhancer->result.view.Get():nullptr)):nullptr;
+   // Dark-scene shadow lift: only what is drawn on screen changes; analysis,
+   // recording and every earlier stage keep the original image.
+   ID3D11ShaderResourceView* shownImage=displayed;ID3D11ShaderResourceView* shownEnhancement=displayEnhancement;
+   if(shadowLift.active()&&displayed){try{shadowLift.measure(g,displayed,t);shownImage=shadowLift.apply(g,displayed,0);if(displayEnhancement)shownEnhancement=shadowLift.apply(g,displayEnhancement,1);}catch(const std::exception& e){log(std::string("Shadow lift disabled: ")+e.what());shadowLift.control.setMode(0);shownImage=displayed;shownEnhancement=displayEnhancement;}}
    const auto visibleCaption=freezePreview?frozenSubtitle:subtitles.snapshot(isLocalVideo&&localSnapshot.paused);
    const double captionTime=(freezePreview||(isLocalVideo&&localSnapshot.paused))?visibleCaption.observedAt:t;
    if(imageOnly){
     ImGui::SetNextWindowPos({0,0});ImGui::SetNextWindowSize(size);ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
     ImGui::Begin("Fullscreen image",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoScrollbar);
-    if(displayed&&w&&h){float scale=displayControls.scale(w,h,size.x,size.y);ImGui::SetCursorPos({(size.x-w*scale)/2,(size.y-h*scale)/2});auto p=ImGui::GetCursorScreenPos();nrControls.drawPair(displayed,{w*scale,h*scale},displayEnhancement,true);const auto& caption=visibleCaption;drawSubtitleOverlay(p,{w*scale,h*scale},subtitleSettings,caption,(freezePreview||(isLocalVideo&&localSnapshot.paused))?caption.observedAt:t,true);}ImGui::End();ImGui::PopStyleVar();
+    if(displayed&&w&&h){float scale=displayControls.scale(w,h,size.x,size.y);ImGui::SetCursorPos({(size.x-w*scale)/2,(size.y-h*scale)/2});auto p=ImGui::GetCursorScreenPos();nrControls.drawPair(shownImage,{w*scale,h*scale},shownEnhancement,true);const auto& caption=visibleCaption;drawSubtitleOverlay(p,{w*scale,h*scale},subtitleSettings,caption,(freezePreview||(isLocalVideo&&localSnapshot.paused))?caption.observedAt:t,true);}ImGui::End();ImGui::PopStyleVar();
    }else{
    ImGui::SetNextWindowPos({0,0});ImGui::SetNextWindowSize({size.x-panel,size.y});
    ImGui::Begin("Preview",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoScrollbar);
@@ -638,7 +734,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
    ImGui::Separator();auto area=ImGui::GetContentRegionAvail();float aw=area.x;
    const float comparisonHeight=fg&&comparison.enabled?std::min(355.f,std::max(aw<680?310.f:270.f,area.y*.36f)):58.f;
    float ah=std::max(100.f,area.y-comparisonHeight-38);auto startPos=ImGui::GetCursorPos();
-   if(displayed&&w&&h){auto clip=ImGui::GetCursorScreenPos();ImGui::GetWindowDrawList()->PushClipRect(clip,{clip.x+aw,clip.y+ah},true);float scale=displayControls.scale(w,h,aw,ah);float iw=w*scale,ih=h*scale;ImGui::SetCursorPos({startPos.x+(aw-iw)/2,startPos.y+(ah-ih)/2});auto p=ImGui::GetCursorScreenPos();nrControls.drawPair(displayed,{iw,ih},displayEnhancement,false,!subtitleSettings.editOverlay);const auto& caption=visibleCaption;drawSubtitleOverlay(p,{iw,ih},subtitleSettings,caption,(freezePreview||(isLocalVideo&&localSnapshot.paused))?caption.observedAt:t);ImGui::GetWindowDrawList()->PopClipRect();}
+   if(displayed&&w&&h){auto clip=ImGui::GetCursorScreenPos();ImGui::GetWindowDrawList()->PushClipRect(clip,{clip.x+aw,clip.y+ah},true);float scale=displayControls.scale(w,h,aw,ah);float iw=w*scale,ih=h*scale;ImGui::SetCursorPos({startPos.x+(aw-iw)/2,startPos.y+(ah-ih)/2});auto p=ImGui::GetCursorScreenPos();nrControls.drawPair(shownImage,{iw,ih},shownEnhancement,false,!subtitleSettings.editOverlay);const auto& caption=visibleCaption;drawSubtitleOverlay(p,{iw,ih},subtitleSettings,caption,(freezePreview||(isLocalVideo&&localSnapshot.paused))?caption.observedAt:t);ImGui::GetWindowDrawList()->PopClipRect();}
    else {ImGui::TextUnformatted(tr("Waiting for capture or test source..."));}
    ImGui::SetCursorPos({startPos.x,startPos.y+ah+4});
    if(fg)comparison.draw(g,root,comparisonHeight);
@@ -783,6 +879,13 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
      if(ImGui::BeginTabItem(nrControls.text("Display","Zobrazení"),nullptr,previewTab==7?ImGuiTabItemFlags_SetSelected:0)){
       auto previous=displayControls.fit;auto previousAwake=displayControls.awakeMode;displayControls.panel(window,fullscreen);
       if(previous!=displayControls.fit||previousAwake!=displayControls.awakeMode)displayControls.save(root/L"display-settings.txt");
+      {ui::section(czech?"ZESVĚTLENÍ TMAVÝCH SCÉN (F5)":"DARK SCENE BRIGHTENING (F5)");auto& lift=shadowLift.control;bool changed=false;
+       const char* modes[]={czech?"Vypnuto":"Off",czech?"Adaptivně – jen tmavé scény":"Adaptive – dark scenes only",czech?"Vždy":"Always"};int mode=lift.mode;
+       if(ImGui::Combo(czech?"Zesvětlení stínů":"Shadow lift",&mode,modes,3)){lift.setMode(mode);changed=true;}
+       ImGui::BeginDisabled(!lift.mode);int percent=int(lift.strength*100+.5f);if(ImGui::SliderInt(czech?"Síla##shadow-lift":"Strength##shadow-lift",&percent,0,100,"%d %%"))lift.strength=percent/100.f;if(ImGui::IsItemDeactivatedAfterEdit())changed=true;ImGui::EndDisabled();
+       if(lift.mode)ImGui::TextColored(ui::accent,"%s",shadowLift.status(czech).c_str());
+       ImGui::TextWrapped("%s",czech?"Zvedne jen tmavé tóny, podobně jako Black Equalizer / Shadow Boost u monitorů: černá zůstane černá a světla, cedule ani neon se nepřepálí. Adaptivní režim měří medián jasu scény (bez černých pruhů) a v tmavé scéně zesvětlí plynule zhruba za sekundu; ve světlé scéně se vypne rychleji. Mění se jen zobrazený obraz, ne snímání, titulky, NR, frame gen ani záznam. F5 zapne / vypne.":"Raises only the dark tones, like a monitor's Black Equalizer / Shadow Boost: black stays black and lights, signs or neon do not blow out. Adaptive mode measures the scene's median brightness (ignoring black bars) and eases in over about a second in dark scenes; it backs off faster in bright ones. Only the displayed image changes, not capture, subtitles, NR, frame generation or recording. F5 toggles it.");
+       if(changed)lift.save(root/L"shadow-lift-settings.txt");}
       if(displayAwake.error())ImGui::Text("Windows power request error: %lu",displayAwake.error());
       ui::section(nrControls.text("GPU FOR IMAGE PROCESSING","GPU PRO ZPRACOVÁNÍ OBRAZU"));
       ImGui::TextWrapped("%s: %s",nrControls.text("Active","Aktivní"),g.adapterName.c_str());
@@ -880,12 +983,17 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
    if(!(savedSubtitleSettings==subtitleSettings)&&!ImGui::IsMouseDown(ImGuiMouseButton_Left)){subtitleSettings.save(root/L"subtitle-settings.txt");savedSubtitleSettings=subtitleSettings;}
    if(!(savedNrControls==nrControls)&&!ImGui::IsMouseDown(ImGuiMouseButton_Left)){nrControls.save(root/L"nr-settings.txt");savedNrControls=nrControls;}
    if(imageOnly&&fullscreenStats){
-    const auto text=outputStatsText(live&&displayed,displayVerification.available,dxgiRate,outFps,latency,p95);
+    auto text=outputStatsText(live&&displayed,displayVerification.available,dxgiRate,outFps,latency,p95);if(shadowLift.active())text+="\n"+shadowLift.status(czech);
     auto font=ui::mono?ui::mono:ImGui::GetFont();const float fontSize=14.f;
     const auto bounds=font->CalcTextSizeA(fontSize,10000.f,0.f,text.c_str());
     const ImVec2 p{std::max(8.f,size.x-bounds.x-22.f),12.f};auto draw=ImGui::GetForegroundDrawList();
     draw->AddRectFilled({p.x-8,p.y-5},{p.x+bounds.x+8,p.y+bounds.y+5},IM_COL32(12,16,13,165),4.f);
     draw->AddText(font,fontSize,p,IM_COL32(235,240,230,225),text.c_str());
+   }
+   if(t<shadowLift.toastUntil){
+    const auto text=shadowLift.status(czech);auto font=ui::mono?ui::mono:ImGui::GetFont();const float fontSize=18.f;
+    const auto bounds=font->CalcTextSizeA(fontSize,10000.f,0.f,text.c_str());const ImVec2 p{(size.x-bounds.x)/2,18.f};auto draw=ImGui::GetForegroundDrawList();
+    draw->AddRectFilled({p.x-12,p.y-7},{p.x+bounds.x+12,p.y+bounds.y+7},IM_COL32(12,16,13,200),5.f);draw->AddText(font,fontSize,p,IM_COL32(235,240,230,240),text.c_str());
    }
    ImGui::Render();
    std::string recordedOutput;
@@ -927,6 +1035,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
      <<"\nfg_backend="<<vfg.backend()<<"\nrife_loading="<<vfg.loading()<<"\nrife_worker_ms="<<vfg.processingMs()<<"\ninput_width="<<w<<"\ninput_height="<<h<<"\nclean_output="<<imageOnly<<'\n';
     running=false;
    }
+   loopDrawMs+=(now()-drawStarted)*1000;pumpNr();
    auto presentStarted=now();auto hr=g.present(inSizeMove?false:vsync);presentationPermit=false;
    if(proofTaken){
     const bool hasCaption=subtitleSettings.enabled&&!visibleCaption.translated.empty()&&captionTime<visibleCaption.expiresAt;
@@ -940,7 +1049,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR cmd,int){
    else if(FAILED(hr))throw std::runtime_error("Present failed "+std::to_string(unsigned(hr)));
    if(hr==S_OK&&displayed){displayVerification.submitted(g.swap.Get(),displayedGenerated,displayedId);if(auto c=displayVerification.observe(g.swap.Get()))analysis.confirmed(c->submission.generated,c->submission.image,c->submission.present,c->refresh,c->syncRefresh,c->syncQpc);}
    newContent=false;newGenerated=false;
-   if(!vsync&&!inSizeMove)gpuPollWait.wait();
+   if(!vsync&&!inSizeMove)pollWait();
   };
   {
    FrameTickBinding binding(window,renderFrame);

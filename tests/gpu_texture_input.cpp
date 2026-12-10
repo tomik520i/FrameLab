@@ -18,7 +18,8 @@ int main(int argc,char** argv){try{
  g.context->UpdateSubresource(rgba.texture.Get(),0,nullptr,pixels.data(),w*4,0);TextureConvert converter;converter.copy(g,rgba.view.Get(),bgra,w,h);
  auto converted=read(g,bgra);for(size_t i=0;i<pixels.size();++i){auto p=pixels[i];auto expected=(p&0xff00ff00)|((p&255)<<16)|((p>>16)&255);if(converted[i]!=expected)throw std::runtime_error("RGBA/BGRA conversion changed channels or pixels");}
  if(argc>1){for(bool optical:{false,true}){
-  FrameGenerator cpu,gpu;cpu.useOptical=gpu.useOptical=optical;cpu.initialize(g.device.Get(),out[0].texture.Get(),w,h,0,argv[1]);gpu.initialize(g.device.Get(),out[1].texture.Get(),w,h,0,argv[1]);
+  // The CPU-upload reference also runs NVIDIA VFG inline; the GPU-upload path runs it on the worker thread.
+  FrameGenerator cpu,gpu;cpu.useOptical=gpu.useOptical=optical;Vfg::threadedRun=false;cpu.initialize(g.device.Get(),out[0].texture.Get(),w,h,0,argv[1]);Vfg::threadedRun=true;gpu.initialize(g.device.Get(),out[1].texture.Get(),w,h,0,argv[1]);
   for(unsigned frame=0;frame<5;++frame){unsigned parity=frame%2;
    for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)converted[y*w+x]=0xff000000|(((x+frame*9)%w*255/w)<<16)|((y*255/h)<<8)|23;
    g.context->UpdateSubresource(bgra.texture.Get(),0,nullptr,converted.data(),w*4,0);cpu.upload(reinterpret_cast<const unsigned char*>(converted.data()),parity);gpu.upload(bgra.texture.Get(),parity);
@@ -29,6 +30,6 @@ int main(int argc,char** argv){try{
    }
   }
  }}
- std::cout<<"PASS: exact GPU RGBA/BGRA conversion; CPU/GPU FG uploads across both parities and 4x phases\n";
+ std::cout<<"PASS: exact GPU RGBA/BGRA conversion; CPU/GPU FG uploads (inline and worker-thread VFG run) across both parities and 4x phases\n";
  return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

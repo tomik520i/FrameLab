@@ -1,5 +1,7 @@
 # FrameLab preview.20 — start here
 
+**F5 · Dark scene brightening** — In Display → Shadow lift, choose Adaptive or Always. F5 toggles the last active mode. Start at 60%. Adaptive mode measures median brightness, ignores black bars and raises shadows gradually. It backs off faster in bright scenes. Strength sets the maximum, so 0% in daylight is expected. Only the displayed image changes. OCR, subtitles, NR, frame generation and recordings keep their original inputs. [Compare the night scene](https://opicebot.cz/framelab/?lang=en#shadow-lift)
+
 [Česky](INSTALL.cs.md) · [Web comparisons](https://opicebot.cz/framelab/)
 
 [Illustrated walkthrough: current screenshots, numbered steps and zoom](https://opicebot.cz/framelab/guide/visual-en.html). The same guide is included offline as **VISUAL GUIDE.html**.

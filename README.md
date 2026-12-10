@@ -1,5 +1,7 @@
 # FrameLab
 
+**F5 · Dark scene brightening** — In Display → Shadow lift, choose Adaptive or Always. F5 toggles the last active mode. Start at 60%. Adaptive mode measures median brightness, ignores black bars and raises shadows gradually. It backs off faster in bright scenes. Strength sets the maximum, so 0% in daylight is expected. Only the displayed image changes. OCR, subtitles, NR, frame generation and recordings keep their original inputs. [Compare the night scene](https://opicebot.cz/framelab/?lang=en#shadow-lift)
+
 **Preview.20: subtitle recovery, separate speaker lines and an optional custom prompt editor. OpenAI can restart directly with a saved model and key; slow captions no longer hold up the queue.** [Release notes and upgrade](docs/release-preview20.md).
 
 **Previously in preview.19:** custom OpenAI-compatible/Ollama servers and optional conversation memory. Memory defaults off and can worsen topic changes. [75-scenario actual-app evaluation](https://opicebot.cz/framelab/runs/2026-11-24-context75/?lang=en) · [Release notes](docs/release-preview19.md) · [Memory guide](https://opicebot.cz/framelab/guide/memory-en.html).

@@ -4,6 +4,10 @@
 
 ## English
 
+In Display → Shadow lift, choose Adaptive or Always. F5 toggles the last active mode. Start at 60%. Adaptive mode measures median brightness, ignores black bars and raises shadows gradually. It backs off faster in bright scenes. Strength sets the maximum, so 0% in daylight is expected. Only the displayed image changes. OCR, subtitles, NR, frame generation and recordings keep their original inputs.
+
+Seoul at night · Scene 8% · Strength 60% · Applied 59%. Left is the original, right is the GPU output after eight simulated seconds on a still photo. [Interactive comparison](https://opicebot.cz/framelab/#shadow-lift). The brighter Race Street control measured 35% and stayed byte-identical. The content clock now guides frame pacing and NVIDIA VFG runs on a worker thread.
+
 This release publishes the local subtitle fixes used after preview.19. It does not replace the translation models or promise better language quality from the example prompt.
 
 - **OpenAI recovery:** a saved reviewed model and Windows-stored key can start without refreshing the model list. Use **Subtitles → Start OpenAI translation** or **Restart OpenAI translation**. An explicit restart clears the current translation session/history.
@@ -26,6 +30,10 @@ To preserve settings, close FrameLab first, keep the previous folder as a backup
 
 ## Česky
 
+V Zobrazení → Zesvětlení stínů vyber Adaptivně nebo Vždy. F5 vypne a vrátí poslední aktivní režim. Začni na 60 %. Adaptivní režim měří medián jasu bez černých pruhů a postupně vytáhne stíny. Ve světle ustoupí rychleji. Síla určuje maximum, takže ve dne je 0 % v pořádku. Mění se jen zobrazení. OCR, titulky, NR, generování snímků i záznam pracují s původním vstupem.
+
+Noční Soul · Jas scény 8 % · Síla 60 % · Použito 59 %. Vlevo je originál, vpravo výstup GPU filtru po osmi simulovaných sekundách na stejné fotce. [Porovnání](https://opicebot.cz/framelab/?lang=cs#shadow-lift). U světlejší Race Street (35 %) zůstal výstup shodný. Časování výstupu se řídí obsahem a NVIDIA VFG běží v samostatném vlákně.
+
 Vydání zveřejňuje lokální opravy titulků po preview.19. Nemění překladové modely a neslibuje vyšší kvalitu překladu díky ukázkovému promptu.
 
 - **Obnova OpenAI:** uložený podporovaný model a klíč stačí ke spuštění bez opětovného načítání seznamu modelů. V Titulkách použij **Spustit OpenAI překlad / Restartovat OpenAI překlad**. Ruční restart vymaže aktuální relaci a historii překladače.
@@ -41,3 +49,7 @@ Rozbal celý nový ZIP do nové zapisovatelné složky a spusť **Start FrameLab
 Při zachování nastavení nejdřív aplikaci zavři a původní složku ponech jako zálohu. Přenes existující `app/*-settings.txt`, `app/runtime-session.txt`, `app/subtitle-profiles.txt`, `app/language.txt` a `app/recording-folder.txt` do nového `app`. Nepřepisuj nový program ani Python skripty starými soubory. Stažené modely/runtime lze přenést zvlášť. Klíče zůstávají ve Správci pověření stejného účtu Windows. Čistá instalace používá lokální režim, dokud uživatel API sám nezapne.
 
 [Vlastní server a prompt](https://opicebot.cz/framelab/guide/custom-ai.html#prompt) · [Spuštění a obnova OpenAI](https://opicebot.cz/framelab/guide/remote-subtitles.html#openai) · [Záznam ověření](https://opicebot.cz/framelab/downloads/FrameLab-preview20-validation.json)
+
+## F5 test files
+
+[Original](../website/guide/assets/seoul.png) · [GPU output](../website/guide/assets/seoul-out.png) · [Source photo](https://commons.wikimedia.org/wiki/File:Dark_Seoul_neighborhood_(Unsplash).jpg), Alexandre Chambon, CC0. Scaled and center cropped to 1280 × 960. Decode the original PNG as raw BGRA and run shadow_lift_gpu_test.exe input.bgra output.bgra. This exercises the same shader and adaptation controller as the app.

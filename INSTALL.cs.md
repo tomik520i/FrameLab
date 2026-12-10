@@ -1,5 +1,7 @@
 # FrameLab preview.20 — česká instalace
 
+**F5 · Zesvětlení tmavých scén** — V Zobrazení → Zesvětlení stínů vyber Adaptivně nebo Vždy. F5 vypne a vrátí poslední aktivní režim. Začni na 60 %. Adaptivní režim měří medián jasu bez černých pruhů a postupně vytáhne stíny. Ve světle ustoupí rychleji. Síla určuje maximum, takže ve dne je 0 % v pořádku. Mění se jen zobrazení. OCR, titulky, NR, generování snímků i záznam pracují s původním vstupem. [Porovnat noční scénu](https://opicebot.cz/framelab/?lang=cs#shadow-lift)
+
 [English](START_HERE.md) · [Web a ukázky](https://opicebot.cz/framelab/?lang=cs)
 
 

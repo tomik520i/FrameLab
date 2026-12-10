@@ -20,5 +20,7 @@ public:
  bool loading()const{return rife&&rife->loading();}
  float gpuMs()const{return rife?-1:optical?optical->gpuMs():nvidia.gpuMs();}
  float processingMs()const{return rife?rife->processingMs():gpuMs();}
+ // NVIDIA VFG only: CPU time of the last frame's run and output copy step.
+ Vfg::GenerateTiming vfgTiming()const{return rife||optical?Vfg::GenerateTiming{}:nvidia.lastTiming();}
  void reset(){rife.reset();optical.reset();nvidia.reset();}
 };

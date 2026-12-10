@@ -1,6 +1,8 @@
 # 0.2.0-preview.19-dev — source-only experiment, 2026-11-24
 
-## 0.2.0-preview.20 — 2026-11-27
+## 0.2.0-preview.20 — 2026-12-10
+
+- F5 adaptive shadow lift, content-based presentation timing and NVIDIA VFG on a separate thread.
 
 - OpenAI start/restart with saved model/key; recoverable temporary failures, configurable caption deadlines and output tokens.
 - Latest-caption queue recovery, retained history after ordinary timeouts, and safe memory-update failure handling.

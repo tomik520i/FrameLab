@@ -6,12 +6,41 @@
 #include <cudaD3D11.h>
 #include <vector>
 #include <fstream>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <string>
+#include <thread>
+static double vfgClockMs(){LARGE_INTEGER c,f;QueryPerformanceCounter(&c);QueryPerformanceFrequency(&f);return double(c.QuadPart)*1000/double(f.QuadPart);}
 struct Vfg::Impl {
  HMODULE driver=nullptr;std::vector<HMODULE> dlls;DLL_DIRECTORY_COOKIE directory=nullptr;
  CUcontext ctx=nullptr;CUdevice gpu=0;CUstream stream=nullptr;CUevent first=nullptr,last=nullptr;
  CUgraphicsResource resource=nullptr;CUdeviceptr inputs[2]{},output=0;void* images[3]{};void* effect=nullptr;
  CUgraphicsResource inputResources[2]{};ComPtr<ID3D11Texture2D> inputTextures[2];
- unsigned w=0,h=0,multiplier=2;bool pending=false;float ms=0;
+ unsigned w=0,h=0,multiplier=2;bool pending=false;float ms=0;Vfg::GenerateTiming timing;
+ // Worker for NvVFX_Run. stage: 0 idle, 1 running on the worker, 2 run returned, 3 output copy queued.
+ bool threaded=false;std::thread worker;std::mutex jobMutex;std::condition_variable jobSignal;bool jobQueued=false,stopWorker=false;
+ std::atomic<int> stage{0};std::atomic<float> workerRunMs{0};std::string workerError;
+ void startWorker(){threaded=true;worker=std::thread([this]{
+  cuCtxSetCurrentFn(ctx);
+  for(;;){
+   {std::unique_lock lock(jobMutex);jobSignal.wait(lock,[&]{return stopWorker||jobQueued;});if(stopWorker)return;jobQueued=false;}
+   std::string error;const double started=vfgClockMs();
+   try{cu(cuEventRecordFn(first,stream),"Start GPU timer");cv(run(effect,1),"Run VFG");}catch(const std::exception& e){error=e.what();}
+   workerRunMs.store(float(vfgClockMs()-started));{std::lock_guard lock(jobMutex);workerError=error;}stage.store(2,std::memory_order_release);
+  }
+ });}
+ void stopWorkerThread(){{std::lock_guard lock(jobMutex);stopWorker=true;}jobSignal.notify_all();if(worker.joinable())worker.join();}
+ void queueOutputCopy(){
+  cu(cuGraphicsMapResourcesFn(1,&resource,stream),"Map output");
+  CUarray array=nullptr;
+  try{
+   cu(cuGraphicsSubResourceGetMappedArrayFn(&array,resource,0,0),"Output array");
+   CUDA_MEMCPY2D copy{};copy.srcMemoryType=CU_MEMORYTYPE_DEVICE;copy.srcDevice=output;copy.srcPitch=w*4;copy.dstMemoryType=CU_MEMORYTYPE_ARRAY;copy.dstArray=array;copy.WidthInBytes=w*4;copy.Height=h;
+   cu(cuMemcpy2DAsyncFn(&copy,stream),"GPU output copy");
+  }catch(...){cuGraphicsUnmapResourcesFn(1,&resource,stream);throw;}
+  cu(cuGraphicsUnmapResourcesFn(1,&resource,stream),"Unmap output");cu(cuEventRecordFn(last,stream),"End GPU timer");
+ }
  std::uint64_t uploadRevision=0;VfgPairBinding pairBinding;
 #define FN(n) decltype(&n) n##Fn=nullptr
  FN(cuDeviceGetAttribute);FN(cuInit);FN(cuD3D11GetDevice);FN(cuDevicePrimaryCtxRetain);FN(cuDevicePrimaryCtxRelease);FN(cuCtxSetCurrent);
@@ -30,6 +59,7 @@ struct Vfg::Impl {
  void cv(int r,const char* s){if(r)throw std::runtime_error(std::string(s)+" VFX="+std::to_string(r));}
  template<class T> void bind(HMODULE m,const char* name,T& out){out=reinterpret_cast<T>(GetProcAddress(m,name));if(!out)throw std::runtime_error(std::string("Missing API: ")+name);}
  ~Impl(){
+  stopWorkerThread();
   if(ctx&&cuCtxSetCurrentFn)cuCtxSetCurrentFn(ctx);if(stream&&cuStreamSynchronizeFn)cuStreamSynchronizeFn(stream);
   if(effect&&destroy)destroy(effect);for(auto i:images)if(i&&imageDestroy)imageDestroy(i);
   if(resource&&cuGraphicsUnregisterResourceFn)cuGraphicsUnregisterResourceFn(resource);
@@ -87,7 +117,7 @@ void Vfg::initialize(ID3D11Device* device,ID3D11Texture2D* texture,unsigned w,un
  a.cv(a.setU32(a.effect,"InputWidth",w),"Width");a.cv(a.setU32(a.effect,"InputHeight",h),"Height");a.cv(a.setU32(a.effect,"Mode",mode),"Quality");
  a.cv(a.setU32(a.effect,"AutomaticShotChangeDetectionEnabled",automaticCuts?1:0),"Cut detection");
  a.cv(a.setImage(a.effect,"SrcImage0",a.images[0]),"Input A");a.cv(a.setImage(a.effect,"SrcImage1",a.images[1]),"Input B");
- a.cv(a.load(a.effect),"Load VFG model");a.cv(a.setImage(a.effect,"DstImage0",a.images[2]),"Output");a.cv(a.setU32(a.effect,"FrameMultiplier",2),"2x mode");p=std::move(q);
+ a.cv(a.load(a.effect),"Load VFG model");a.cv(a.setImage(a.effect,"DstImage0",a.images[2]),"Output");a.cv(a.setU32(a.effect,"FrameMultiplier",2),"2x mode");if(threadedRun)a.startWorker();p=std::move(q);
 }
 void Vfg::upload(const unsigned char* pixels,unsigned i){auto& a=*p;if(i>1||a.pending)throw std::runtime_error("Invalid or busy VFG upload");a.cu(a.cuMemcpyHtoDFn(a.inputs[i],pixels,size_t(a.w)*a.h*4),"Upload CUDA input");++a.uploadRevision;}
 void Vfg::upload(ID3D11Texture2D* texture,unsigned i){auto& a=*p;
@@ -123,11 +153,25 @@ void Vfg::generate(unsigned current,bool cut,unsigned index,unsigned multiplier)
   a.cv(a.setU32(a.effect,"ShotChange",cut?1:0),"Cut");a.pairBinding.bound(a.uploadRevision,current,cut,multiplier);
  }
  a.cv(a.setU32(a.effect,"FrameIndex",index),"Temporal position");
- a.cu(a.cuGraphicsMapResourcesFn(1,&a.resource,a.stream),"Map output");
- a.cu(a.cuEventRecordFn(a.first,a.stream),"Start GPU timer");a.cv(a.run(a.effect,1),"Run VFG");
+ if(a.threaded){a.timing={};a.pending=true;a.stage.store(1);{std::lock_guard lock(a.jobMutex);a.jobQueued=true;}a.jobSignal.notify_one();return;}
+ auto clock=vfgClockMs;const double t0=clock();
+ a.cu(a.cuGraphicsMapResourcesFn(1,&a.resource,a.stream),"Map output");const double t1=clock();
+ a.cu(a.cuEventRecordFn(a.first,a.stream),"Start GPU timer");a.cv(a.run(a.effect,1),"Run VFG");const double t2=clock();
  CUarray array=nullptr;a.cu(a.cuGraphicsSubResourceGetMappedArrayFn(&array,a.resource,0,0),"Output array");
  CUDA_MEMCPY2D copy{};copy.srcMemoryType=CU_MEMORYTYPE_DEVICE;copy.srcDevice=a.output;copy.srcPitch=a.w*4;copy.dstMemoryType=CU_MEMORYTYPE_ARRAY;copy.dstArray=array;copy.WidthInBytes=a.w*4;copy.Height=a.h;
  a.cu(a.cuMemcpy2DAsyncFn(&copy,a.stream),"GPU output copy");a.cu(a.cuGraphicsUnmapResourcesFn(1,&a.resource,a.stream),"Unmap output");a.cu(a.cuEventRecordFn(a.last,a.stream),"End GPU timer");a.pending=true;
+ a.timing={float(t1-t0),float(t2-t1),float(clock()-t2)};
 }
-bool Vfg::ready(){if(!p||!p->pending)return false;auto& a=*p;auto result=a.cuEventQueryFn(a.last);if(result==CUDA_ERROR_NOT_READY)return false;a.cu(result,"GPU completion");a.cu(a.cuEventElapsedTimeFn(&a.ms,a.first,a.last),"GPU elapsed");a.pending=false;return true;}
+bool Vfg::ready(){if(!p||!p->pending)return false;auto& a=*p;
+ if(a.threaded){
+  const int stage=a.stage.load(std::memory_order_acquire);if(stage==1)return false;
+  if(stage==2){
+   std::string error;{std::lock_guard lock(a.jobMutex);error=a.workerError;}
+   if(!error.empty()){a.pending=false;a.stage.store(0);throw std::runtime_error(error);}
+   const double started=vfgClockMs();a.cu(a.cuCtxSetCurrentFn(a.ctx),"VFG output context");a.queueOutputCopy();
+   a.timing={0,a.workerRunMs.load(),float(vfgClockMs()-started)};a.stage.store(3);
+  }
+ }
+ auto result=a.cuEventQueryFn(a.last);if(result==CUDA_ERROR_NOT_READY)return false;a.cu(result,"GPU completion");a.cu(a.cuEventElapsedTimeFn(&a.ms,a.first,a.last),"GPU elapsed");a.pending=false;a.stage.store(0);return true;}
 float Vfg::gpuMs()const{return p?p->ms:0;}
+Vfg::GenerateTiming Vfg::lastTiming()const{return p?p->timing:GenerateTiming{};}
